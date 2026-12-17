@@ -10419,6 +10419,261 @@ struct test_leaky_relu : public test_case {
     }
 };
 
+struct test_quest_reference : public test_case {
+    std::vector<float> expected;
+
+    bool run_whole_graph() override { return true; }
+    double err(const float * a, const float * b, size_t n) override {
+        if (n != expected.size()) {
+            return INFINITY;
+        }
+        double error = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            error = std::max(error, (double) std::max(fabsf(a[i] - expected[i]), fabsf(b[i] - expected[i])));
+        }
+        return error;
+    }
+    double max_nmse_err() override { return 1e-4; }
+
+    static void set_floats(ggml_tensor * t, const std::vector<float> & data) {
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+        } else {
+            std::vector<ggml_fp16_t> half(data.size());
+            ggml_fp32_to_fp16_row(data.data(), half.data(), data.size());
+            ggml_backend_tensor_set(t, half.data(), 0, half.size()*sizeof(ggml_fp16_t));
+        }
+    }
+};
+
+struct test_kv_page_update : public test_quest_reference {
+    std::string vars() override { return "D=32,Ncap=19,Hkv=2,S=2,recompute=1"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * e = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 2, 2, 2);
+        auto * old_k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 19, 2, 2);
+        auto * new_k = ggml_dup_tensor(ctx, old_k);
+        auto * p1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+        auto * p2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 3);
+        ggml_set_name(e, "envelope");
+        ggml_set_name(old_k, "old_k");
+        ggml_set_name(new_k, "new_k");
+        ggml_set_name(p1, "pages1");
+        ggml_set_name(p2, "pages2");
+        return ggml_kv_page_update(ctx, ggml_kv_page_update(ctx, e, old_k, p1), new_k, p2);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const std::vector<int32_t> p1 = {0, 65535, 1, 65535, 2, 65535, 3, 65535};
+        const std::vector<int32_t> p2 = {0, 6, 3, 0, -1, 0};
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "pages1"), p1.data(), 0, p1.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "pages2"), p2.data(), 0, p2.size()*sizeof(int32_t));
+        for (const char * name : {"old_k", "new_k"}) {
+            std::vector<float> data(32*19*2*2);
+            for (int s = 0; s < 2; ++s) {
+                for (int h = 0; h < 2; ++h) {
+                    for (int r = 0; r < 19; ++r) {
+                        for (int d = 0; d < 32; ++d) {
+                            data[((s*2 + h)*19 + r)*32 + d] = (name[0] == 'o' ? 100 : -20) + 10*s + 3*h + r + d*0.125f;
+                        }
+                    }
+                }
+            }
+            set_floats(ggml_get_tensor(ctx, name), data);
+        }
+        set_floats(ggml_get_tensor(ctx, "envelope"), std::vector<float>(64*2*2*2, -7));
+        expected.resize(64*2*2*2);
+        for (int s = 0; s < 2; ++s) {
+            for (int h = 0; h < 2; ++h) {
+                for (int p = 0; p < 2; ++p) {
+                    for (int d = 0; d < 32; ++d) {
+                        float lo = 100 + 10*s + 3*h + 16*p + d*0.125f;
+                        float hi = lo + (p == 0 ? 15 : 2);
+                        if (s == 0 && p == 0) {
+                            lo = -20 + 3*h + 1 + d*0.125f;
+                            hi = lo + 1;
+                        } else if (s == 1 && p == 1) {
+                            lo = hi = 0;
+                        }
+                        const int i = ((s*2 + h)*2 + p)*64 + d;
+                        expected[i] = lo;
+                        expected[i + 32] = hi;
+                    }
+                }
+            }
+        }
+    }
+};
+
+struct test_quest_select : public test_quest_reference {
+    const ggml_type type;
+    const int budget;
+    const bool tie;
+    test_quest_select(ggml_type type, int budget, bool tie = false) : type(type), budget(budget), tie(tie) {}
+    std::string vars() override { return VARS_TO_STR3(type, budget, tie); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * q = ggml_new_tensor_4d(ctx, type, 256, 2, 16, 2);
+        auto * e = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 512, 4, 2, 2);
+        auto * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 51, 3, 1, 2);
+        auto * f = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 5, 2, 1, 2);
+        ggml_set_name(q, "q"); ggml_set_name(e, "e"); ggml_set_name(m, "m"); ggml_set_name(f, "f");
+        return ggml_quest_select(ctx, q, e, m, f, budget, 4);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> q(256*2*16*2, 0), e(512*4*2*2, 0), m(51*3*2, 0);
+        std::vector<int32_t> f;
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < 2; ++r) {
+                f.insert(f.end(), {0, 0, 17, 3, -1});
+                m[(s*3 + r)*51 + 3] = -INFINITY;
+                for (int g = 0; g < 4; ++g) {
+                    if (g%2 == 0) {
+                        q[((s*16 + 4*g)*2 + r)*256 + 255] = 1;
+                        q[((s*16 + 4*g + 1)*2 + r)*256 + 254] = -2;
+                    } else {
+                        q[((s*16 + 4*g)*2 + r)*256 + 223] = 1;
+                        q[((s*16 + 4*g + 1)*2 + r)*256 + 255] = 1;
+                        q[((s*16 + 4*g + 2)*2 + r)*256 + 223] = -1;
+                        q[((s*16 + 4*g + 2)*2 + r)*256 + 255] = -1;
+                    }
+                }
+            }
+            for (int h = 0; h < 2; ++h) {
+                for (int p = 0; p < 4; ++p) {
+                    const bool prefer_two = (s == h);
+                    const int i = ((s*2 + h)*4 + p)*512;
+                    e[i + 254] = prefer_two && p == 2 ? (tie ? -2.5f : -3.0f) : -1.0f;
+                    const float upper = prefer_two ? (p == 0 ? 5 : (p == 2 ? 0 : 1)) : (p == 0 ? 8 : 1);
+                    const float lower = p == 0 ? 0 : (prefer_two && p == 2 ? (tie ? -2.5f : -3.0f) : -1.0f);
+                    e[i + 223] = e[i + 255] = lower;
+                    e[i + 479] = e[i + 511] = upper;
+                    e[i + 510] = 0;
+                }
+            }
+        }
+        set_floats(ggml_get_tensor(ctx, "q"), q);
+        set_floats(ggml_get_tensor(ctx, "e"), e);
+        set_floats(ggml_get_tensor(ctx, "m"), m);
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "f"), f.data(), 0, f.size()*sizeof(int32_t));
+        expected.clear();
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < 2; ++r) {
+                for (int g = 0; g < 4; ++g) {
+                    std::vector<int> ids = {0, 17};
+                    if (budget >= 51) {
+                        for (int id = 1; id < 51; ++id) {
+                            if (id != 3 && id != 17) { ids.push_back(id); }
+                        }
+                    } else if (s == g/2 && !tie) {
+                        for (int id = 32; id < 48; ++id) { ids.push_back(id); }
+                    } else {
+                        for (int id = 1; id < 16; ++id) {
+                            if (id != 3) { ids.push_back(id); }
+                        }
+                        for (int id = 48; id < 51; ++id) { ids.push_back(id); }
+                    }
+                    std::sort(ids.begin(), ids.end());
+                    for (int id : ids) { expected.push_back(id); }
+                    expected.insert(expected.end(), budget - ids.size(), -1);
+                }
+            }
+        }
+    }
+};
+
+struct test_flash_attn_ext_grouped : public test_quest_reference {
+    const ggml_type type;
+    const bool full;
+    const int n_kv;
+    const bool extras;
+    test_flash_attn_ext_grouped(ggml_type type, bool full, int n_kv = 19, bool extras = true)
+        : type(type), full(full), n_kv(n_kv), extras(extras) {}
+    std::string vars() override { return VARS_TO_STR4(type, full, n_kv, extras); }
+    double max_nmse_err() override { return 2e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * q = ggml_new_tensor_4d(ctx, type, 32, 2, 8, 2);
+        auto * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, n_kv, 2, 2);
+        auto * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, n_kv, 2, 2);
+        auto * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 2, 1, 2);
+        auto * rows = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, full ? n_kv : (n_kv > 64 ? 83 : 5), 2, 2, 2);
+        auto * sinks = extras ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8) : nullptr;
+        ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v");
+        ggml_set_name(m, "m"); ggml_set_name(rows, "rows");
+        if (sinks) ggml_set_name(sinks, "sinks");
+        auto * out = ggml_flash_attn_ext_grouped_rows(ctx, q, k, v, m, rows, 4, 0.125f,
+                extras ? 2.0f : 0.0f, extras ? 1.5f : 0.0f);
+        ggml_flash_attn_ext_set_sinks(out, sinks);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<float> q(32*2*8*2), k(32*n_kv*2*2), v(k.size()), m(n_kv*2*2), sinks(extras ? 8 : 0);
+        for (size_t i = 0; i < q.size(); ++i) { q[i] = (int(i%13) - 6)*0.125f; }
+        for (size_t i = 0; i < k.size(); ++i) {
+            k[i] = (int(i%17) - 8)*0.125f;
+            v[i] = (int(i%29) - 14)*0.25f;
+        }
+        for (size_t i = 0; i < m.size(); ++i) { m[i] = i%n_kv == 7 ? -INFINITY : (int(i%7) - 3)*0.125f; }
+        if (extras) {
+            for (int h = 0; h < 8; ++h) { sinks[h] = (h - 4)*0.25f; }
+        }
+        std::vector<int32_t> ids;
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < 2; ++r) {
+                for (int g = 0; g < 2; ++g) {
+                    if (full) {
+                        for (int id = 0; id < n_kv; ++id) { ids.push_back(id); }
+                    } else if (n_kv > 64) {
+                        for (int j = 0; j < 82; ++j) {
+                            ids.push_back(j*(n_kv - 2)/81 + (s + g + r)%2);
+                        }
+                        ids.push_back(-1);
+                    } else {
+                        ids.insert(ids.end(), {s + g, 7, 12 + r, 18, -1});
+                    }
+                }
+            }
+        }
+        set_floats(ggml_get_tensor(ctx, "q"), q); set_floats(ggml_get_tensor(ctx, "k"), k);
+        set_floats(ggml_get_tensor(ctx, "v"), v); set_floats(ggml_get_tensor(ctx, "m"), m);
+        if (extras) set_floats(ggml_get_tensor(ctx, "sinks"), sinks);
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), ids.data(), 0, ids.size()*sizeof(int32_t));
+        expected.assign(32*8*2*2, 0);
+        for (int s = 0; s < 2; ++s) {
+            for (int r = 0; r < 2; ++r) {
+                for (int h = 0; h < 8; ++h) {
+                    const int kh = h/4;
+                    const double slope = extras ? pow(2.0, -2.0*(h + 1)/8) : 1.0;
+                    std::vector<double> logits, gathered;
+                    double denom = extras ? exp(sinks[h]) : 0.0;
+                    const int width = full ? n_kv : (n_kv > 64 ? 83 : 5);
+                    for (int j = 0; j < width; ++j) {
+                        const int id = ids[((s*2 + r)*2 + kh)*width + j];
+                        if (id < 0) { break; }
+                        double dot = 0;
+                        for (int d = 0; d < 32; ++d) {
+                            dot += q[((s*8 + h)*2 + r)*32 + d]*k[((s*2 + kh)*n_kv + id)*32 + d];
+                        }
+                        const double score = extras ? 1.5*tanh(dot*0.125/1.5) : dot*0.125;
+                        const double weight = exp(score + slope*m[(s*2 + r)*n_kv + id]);
+                        logits.push_back(weight);
+                        for (int d = 0; d < 32; ++d) { gathered.push_back(v[((s*2 + kh)*n_kv + id)*32 + d]); }
+                        denom += weight;
+                    }
+                    for (int d = 0; d < 32; ++d) {
+                        double sum = 0;
+                        for (size_t j = 0; j < logits.size(); ++j) { sum += logits[j]*gathered[j*32 + d]; }
+                        expected[((s*2 + r)*8 + h)*32 + d] = sum/denom;
+                    }
+                }
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT
 struct test_flash_attn_ext : public test_case {
     const int64_t hsk; // K head size
@@ -15211,6 +15466,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {512, 512, 1, 1}, 0, 1, 0, 1, 0, 0, 0, 0, tfrm, circular));
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 1, 2, 3, 4, 5, 6, 7, 8, tfrm, circular));
             test_cases.emplace_back(new test_pad_ext(GGML_TYPE_F32, {11, 22, 33, 44}, 0, 2, 0, 4, 0, 6, 0, 8, tfrm, circular));
+        }
+    }
+
+    test_cases.emplace_back(new test_kv_page_update());
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int budget : {20, 51, 67}) {
+            test_cases.emplace_back(new test_quest_select(type, budget));
+        }
+        test_cases.emplace_back(new test_quest_select(type, 20, true));
+        for (bool full : {false, true}) {
+            test_cases.emplace_back(new test_flash_attn_ext_grouped(type, full));
+            test_cases.emplace_back(new test_flash_attn_ext_grouped(type, full, 129));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_grouped(type, false, 65553));
+        for (int n_kv : {19, 129}) {
+            test_cases.emplace_back(new test_flash_attn_ext_grouped(type, false, n_kv, false));
         }
     }
 

@@ -295,6 +295,13 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+if (GGML_CPU)
+    llama_test(test-llama-context NAME test-quest-state LABEL "main behavior backend"
+        ARGS -m "${MODEL_DIR}/qwen3-dense.gguf" --device none -ngl 0 -t 2 -tb 2
+             -fa on -ctk f16 -ctv f16 --quest-budget 84 --test "^quest_restore$")
+    set_tests_properties(test-quest-state PROPERTIES FIXTURES_REQUIRED generate-models)
+endif()
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 
 #include <unordered_map>
+#include <set>
 #include <vector>
 
 struct llama_cparams;
@@ -161,6 +162,13 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
+    void enable_quest();
+    bool get_has_quest_dirty() const { return !quest_dirty.empty(); }
+    void set_input_quest_pages(ggml_tensor * dst, const slot_info * sinfo) const;
+    void set_input_quest_forced(ggml_tensor * dst, ggml_tensor * mask, const llama_ubatch * ubatch) const;
+    ggml_tensor * build_quest_update(ggml_context * ctx, int32_t il, ggml_tensor * k_write,
+            ggml_tensor * pages, const slot_info & sinfo) const;
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;
@@ -291,6 +299,7 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+        ggml_tensor * quest_envelope = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -347,6 +356,12 @@ private:
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    std::set<uint32_t> quest_dirty;
+    bool quest_enabled = false;
+    void quest_mark_removed(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void quest_mark_all();
+    void quest_update(llama_context * lctx);
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -428,6 +443,10 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    ggml_tensor * build_quest_update(ggml_context * ctx, int32_t il, ggml_tensor * k_write, ggml_tensor * pages) const;
+    uint32_t get_quest_stream_base() const { return sinfos[i_cur].s0; }
+    void set_input_quest(ggml_tensor * pages, ggml_tensor * forced, ggml_tensor * mask, const llama_ubatch * ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

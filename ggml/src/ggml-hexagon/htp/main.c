@@ -1016,6 +1016,12 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_FLASH_ATTN_EXT:
             return op_flash_attn_ext(octx);
 
+        case HTP_OP_KV_PAGE_UPDATE:
+            return op_kv_page_update(octx);
+
+        case HTP_OP_QUEST_SELECT:
+            return op_quest_select(octx);
+
         case HTP_OP_SET_ROWS:
             return op_set_rows(octx);
 

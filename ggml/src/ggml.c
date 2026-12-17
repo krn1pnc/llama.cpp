@@ -1118,9 +1118,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "KV_PAGE_UPDATE",
+    "QUEST_SELECT",
+    "FLASH_ATTN_EXT_GROUPED_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1238,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "kv_page_update(x)",
+    "quest_select(x)",
+    "flash_attn_ext_grouped_rows(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3321,6 +3327,7 @@ bool ggml_prec_set_acc(
             }
             break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS:
             {
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 3, prec_i32);
@@ -3365,6 +3372,7 @@ enum ggml_prec ggml_prec_get_acc(
         case GGML_OP_MUL_MAT_ID:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
         default:
             return GGML_PREC_UNDEFINED;
@@ -5518,6 +5526,55 @@ struct ggml_tensor * ggml_arange(
     return result;
 }
 
+struct ggml_tensor * ggml_kv_page_update(
+        struct ggml_context * ctx,
+        struct ggml_tensor * envelope,
+        struct ggml_tensor * k,
+        struct ggml_tensor * pages) {
+    GGML_ASSERT(k->type == GGML_TYPE_F16 && envelope->type == GGML_TYPE_F16);
+    GGML_ASSERT(k->nb[0] == sizeof(ggml_fp16_t) && envelope->nb[0] == sizeof(ggml_fp16_t));
+    GGML_ASSERT(envelope->ne[0] == 2*k->ne[0] && envelope->ne[1] == (k->ne[1] + 15)/16);
+    GGML_ASSERT(envelope->ne[2] == k->ne[2] && envelope->ne[3] == k->ne[3]);
+    GGML_ASSERT(pages->type == GGML_TYPE_I32 && ggml_is_contiguous(pages));
+    GGML_ASSERT(pages->ne[0] == 2 && pages->ne[2] == 1 && pages->ne[3] == 1);
+    struct ggml_tensor * result = ggml_view_tensor(ctx, envelope);
+    result->op = GGML_OP_KV_PAGE_UPDATE;
+    result->src[0] = k;
+    result->src[1] = pages;
+    result->src[2] = envelope;
+    return result;
+}
+
+struct ggml_tensor * ggml_quest_select(
+        struct ggml_context * ctx,
+        struct ggml_tensor * q,
+        struct ggml_tensor * envelope,
+        struct ggml_tensor * mask,
+        struct ggml_tensor * forced,
+        int32_t budget,
+        int32_t group_size) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_F16);
+    GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
+    GGML_ASSERT(envelope->type == GGML_TYPE_F16 && envelope->nb[0] == sizeof(ggml_fp16_t));
+    GGML_ASSERT(envelope->ne[0] == 2*q->ne[0] && envelope->ne[3] == q->ne[3]);
+    GGML_ASSERT(q->ne[2] % envelope->ne[2] == 0);
+    GGML_ASSERT(group_size > 0 && (q->ne[2]/envelope->ne[2]) % group_size == 0);
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask));
+    GGML_ASSERT(mask->ne[0] <= 16*envelope->ne[1] && mask->ne[0] <= INT32_MAX);
+    GGML_ASSERT(mask->ne[1] >= q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+    GGML_ASSERT(forced->type == GGML_TYPE_I32 && ggml_is_contiguous(forced));
+    GGML_ASSERT(forced->ne[1] == q->ne[1] && forced->ne[2] == 1 && forced->ne[3] == q->ne[3]);
+    GGML_ASSERT(budget > 0);
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, budget, q->ne[2]/group_size, q->ne[1], q->ne[3]);
+    ggml_set_op_params_i32(result, 0, group_size);
+    result->op = GGML_OP_QUEST_SELECT;
+    result->src[0] = q;
+    result->src[1] = envelope;
+    result->src[2] = mask;
+    result->src[3] = forced;
+    return result;
+}
+
 // ggml_flash_attn_ext
 
 static struct ggml_tensor * ggml_flash_attn_ext_impl(
@@ -5527,15 +5584,30 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         struct ggml_tensor  * v,
         struct ggml_tensor  * mask,
         struct ggml_tensor  * kv_rows,
+        int32_t               group_size,
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
     GGML_ASSERT(ggml_is_contiguous_rows(q));
-    GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
+    if (group_size == 0) {
+        GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
+    }
     // TODO: check if vT can be multiplied by (k*qT)
 
-    if (kv_rows) {
+    if (group_size > 0) {
+        GGML_ASSERT(q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_F16);
+        GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
+        GGML_ASSERT(k->nb[0] == sizeof(ggml_fp16_t) && v->nb[0] == sizeof(ggml_fp16_t));
+        GGML_ASSERT(k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2]);
+        GGML_ASSERT(q->ne[2] % k->ne[2] == 0 && (q->ne[2]/k->ne[2]) % group_size == 0);
+        GGML_ASSERT(q->ne[3] == k->ne[3] && q->ne[3] == v->ne[3]);
+        GGML_ASSERT(mask && mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1]);
+        GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+        GGML_ASSERT(kv_rows && kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
+        GGML_ASSERT(kv_rows->ne[0] > 0 && kv_rows->ne[1] == q->ne[2]/group_size);
+        GGML_ASSERT(kv_rows->ne[2] == q->ne[1] && kv_rows->ne[3] == q->ne[3]);
+    } else if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
         GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
@@ -5566,8 +5638,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     float params[] = { scale, max_bias, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
+    ggml_set_op_params_i32(result, 5, group_size);
 
-    result->op     = GGML_OP_FLASH_ATTN_EXT;
+    result->op     = group_size > 0 ? GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS : GGML_OP_FLASH_ATTN_EXT;
     result->src[0] = q;
     result->src[1] = k;
     result->src[2] = v;
@@ -5586,7 +5659,7 @@ struct ggml_tensor * ggml_flash_attn_ext(
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
-    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);
+    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, 0, scale, max_bias, logit_softcap);
 }
 
 struct ggml_tensor * ggml_flash_attn_ext_rows(
@@ -5599,13 +5672,33 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
         float                 scale,
         float                 max_bias,
         float                 logit_softcap) {
-    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit_softcap);
+    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, 0, scale, max_bias, logit_softcap);
+}
+
+struct ggml_tensor * ggml_flash_attn_ext_grouped_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor * q,
+        struct ggml_tensor * k,
+        struct ggml_tensor * v,
+        struct ggml_tensor * mask,
+        struct ggml_tensor * rows,
+        int32_t group_size,
+        float scale,
+        float max_bias,
+        float logit_softcap) {
+    GGML_ASSERT(group_size > 0);
+    return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, rows, group_size, scale, max_bias, logit_softcap);
+}
+
+int32_t ggml_flash_attn_ext_get_group_size(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
+    return ggml_get_op_params_i32(a, 5);
 }
 
 
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
 
     const int32_t prec_i32 = ggml_get_op_params_i32(a, 3);
 
@@ -5615,7 +5708,7 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
     GGML_ASSERT(n_kv_max >= 0);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
@@ -5629,7 +5722,7 @@ void ggml_flash_attn_ext_set_sinks(
         return;
     }
 
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
     GGML_ASSERT(a->src[0]->ne[2] == sinks->ne[0]);
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
@@ -5649,10 +5742,13 @@ bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
 }
 
 static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
 
     if (!ggml_flash_attn_ext_has_bias(a)) {
         return a->src[7] == NULL;
+    }
+    if (ggml_flash_attn_ext_get_group_size(a) > 0) {
+        return false;
     }
 
     const struct ggml_tensor * q         = a->src[0];
@@ -5710,7 +5806,7 @@ void ggml_flash_attn_ext_set_bias(
         struct ggml_tensor * a,
         struct ggml_tensor * bias,
         struct ggml_tensor * bias_idxs) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
     a->src[6] = bias;
     a->src[7] = bias_idxs;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
@@ -5721,7 +5817,7 @@ void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * a,
         struct ggml_tensor * bias,
         struct ggml_tensor * bias_idxs) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
@@ -7677,6 +7773,9 @@ void ggml_build_backward_expand(
         if (!node_needs_grad) {
             continue;
         }
+
+        GGML_ASSERT(node->op != GGML_OP_KV_PAGE_UPDATE && "KV page envelope updates do not support gradients");
+        GGML_ASSERT(node->op != GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS && "grouped row attention does not support gradients");
 
         // inplace operations are currently not supported
         GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_VIEW ||

@@ -6,6 +6,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -421,7 +422,234 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::enable_quest() {
+    if (quest_enabled) {
+        return;
+    }
+    if (layers.empty() || v_trans || hparams.is_mla() || n_swa || is_indexer) {
+        throw std::runtime_error("Quest requires a nonempty ordinary FP16 full-attention cache");
+    }
+    if (other && !other->quest_enabled) {
+        throw std::runtime_error("Quest requires the shared source cache to enable Quest first");
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> contexts;
+    for (auto & layer : layers) {
+        if (layer.quest_envelope) {
+            continue;
+        }
+        if (layer.k->type != GGML_TYPE_F16 || !layer.v || layer.v->type != GGML_TYPE_F16) {
+            throw std::runtime_error("Quest requires FP16 K and V storage");
+        }
+        if (hparams.n_head_kv(layer.il) == 0 || hparams.n_head(layer.il) % (4*hparams.n_head_kv(layer.il)) != 0) {
+            throw std::runtime_error("Quest requires the Q/KV head ratio to be divisible by four");
+        }
+        auto buft = ggml_backend_buffer_get_type(layer.k->buffer);
+        auto & context = contexts[buft];
+        if (!context) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ layers.size()*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            context.reset(ggml_init(params));
+            if (!context) {
+                throw std::runtime_error("failed to create Quest envelope context");
+            }
+        }
+        layer.quest_envelope = ggml_new_tensor_4d(context.get(), GGML_TYPE_F16,
+                2*hparams.n_embd_head_k(layer.il), (get_size() + 15)/16, hparams.n_head_kv(layer.il), n_stream);
+        ggml_format_name(layer.quest_envelope, "cache_quest_envelope_l%d", layer.il);
+    }
+    for (auto & entry : contexts) {
+        ctxs_bufs.emplace(std::move(entry.second), entry.first, "Quest envelopes");
+    }
+    quest_enabled = true;
+    if (!other) {
+        quest_mark_all();
+    }
+}
+
+void llama_kv_cache::quest_mark_removed(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!quest_enabled) {
+        return;
+    }
+    const uint32_t n_pages = (get_size() + 15)/16;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (seq_id >= 0 && s != seq_to_stream[seq_id]) {
+            continue;
+        }
+        const auto & cells = v_cells[s];
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.pos_in(i, p0, p1) &&
+                    (seq_id < 0 || (cells.seq_has(i, seq_id) && cells.seq_count(i) == 1))) {
+                quest_dirty.insert(s*n_pages + i/16);
+            }
+        }
+    }
+}
+
+void llama_kv_cache::quest_mark_all() {
+    if (!quest_enabled) {
+        return;
+    }
+    const uint32_t n_pages = (get_size() + 15)/16;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells[s];
+        for (uint32_t i = 0; i < cells.used_max_p1(); ++i) {
+            if (!cells.is_empty(i)) {
+                quest_dirty.insert(s*n_pages + i/16);
+            }
+        }
+    }
+}
+
+void llama_kv_cache::set_input_quest_pages(ggml_tensor * dst, const slot_info * sinfo) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[0] == 2 && ggml_backend_buffer_is_host(dst->buffer));
+    auto * data = static_cast<int32_t *>(dst->data);
+    std::fill_n(data, ggml_nelements(dst), -1);
+    const uint32_t n_pages = (get_size() + 15)/16;
+    uint32_t count = 0;
+    auto append = [&](uint32_t stream, uint32_t page) {
+        const int32_t id = (stream - (sinfo ? sinfo->s0 : 0))*n_pages + page;
+        if (sinfo) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (data[2*i] == id) {
+                    return;
+                }
+            }
+        }
+        GGML_ASSERT(count < (uint32_t) dst->ne[1]);
+        uint32_t bits = 0;
+        for (uint32_t r = 0; r < 16 && page*16 + r < get_size(); ++r) {
+            if (!v_cells[stream].is_empty(page*16 + r)) {
+                bits |= 1u << r;
+            }
+        }
+        data[2*count] = id;
+        data[2*count + 1] = bits;
+        ++count;
+    };
+    if (sinfo) {
+        for (uint32_t s = 0; s < sinfo->n_stream(); ++s) {
+            uint32_t previous_page = n_pages;
+            for (uint32_t idx : sinfo->idxs[s]) {
+                const uint32_t page = idx/16;
+                if (page != previous_page) {
+                    append(sinfo->strm[s], page);
+                    previous_page = page;
+                }
+            }
+        }
+    } else {
+        GGML_ASSERT(quest_dirty.size() <= (size_t) dst->ne[1]);
+        for (uint32_t id : quest_dirty) {
+            append(id/n_pages, id%n_pages);
+        }
+    }
+}
+
+void llama_kv_cache::set_input_quest_forced(ggml_tensor * dst, ggml_tensor * mask, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[1] == 1 && dst->ne[0] == 68);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer) && ggml_backend_buffer_is_host(mask->buffer));
+    auto * data = static_cast<int32_t *>(dst->data);
+    const auto * mask_data = static_cast<const ggml_fp16_t *>(mask->data);
+    std::fill_n(data, ggml_nelements(dst), -1);
+    for (int64_t s = 0; s < mask->ne[3]; ++s) {
+        const auto seq_id = ubatch->seq_id[s][0];
+        const auto & cells = v_cells[seq_to_stream[seq_id]];
+        const auto & order = cells.seq_pos_get(seq_id);
+        auto visible = [&](uint32_t row) {
+            return row < (uint32_t) mask->ne[0] &&
+                std::isfinite(ggml_fp16_to_fp32(mask_data[s*mask->ne[0] + row]));
+        };
+        int32_t * out = data + 68*s;
+        size_t n_first = 0;
+        for (const auto & entry : order) {
+            if (visible(entry.second)) {
+                out[n_first++] = entry.second;
+                if (n_first == 4) {
+                    break;
+                }
+            }
+        }
+        std::array<int32_t, 64> latest;
+        size_t n_latest = 0;
+        for (auto it = order.rbegin(); it != order.rend() && n_latest < latest.size(); ++it) {
+            if (visible(it->second)) {
+                latest[n_latest++] = it->second;
+            }
+        }
+        size_t n = n_first;
+        while (n_latest > 0) {
+            const int32_t row = latest[--n_latest];
+            if (std::find(out, out + n_first, row) == out + n_first) {
+                out[n++] = row;
+            }
+        }
+    }
+}
+
+ggml_tensor * llama_kv_cache::build_quest_update(ggml_context * ctx, int32_t il, ggml_tensor * k_write,
+        ggml_tensor * pages, const slot_info & sinfo) const {
+    GGML_ASSERT(quest_enabled);
+    for (uint32_t s = 0; s < sinfo.strm.size(); ++s) {
+        if (sinfo.strm[s] != static_cast<llama_seq_id>(sinfo.s0 + s)) {
+            throw std::runtime_error("Quest requires consecutive cache streams in stream order");
+        }
+    }
+    const auto & layer = layers[map_layer_ids.at(il)];
+    auto * envelope = layer.quest_envelope;
+    const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+    envelope = ggml_view_4d(ctx, envelope, envelope->ne[0], envelope->ne[1], envelope->ne[2], ns,
+            envelope->nb[1], envelope->nb[2], envelope->nb[3], sinfo.s0*envelope->nb[3]);
+    auto * k = get_k(ctx, il, get_size(), sinfo);
+    if (k_write) {
+        k = ggml_view_4d(ctx, k_write, k->ne[0], k->ne[1], k->ne[2], k->ne[3],
+                k->nb[1], k->nb[2], k->nb[3], sinfo.s0*layer.k->nb[2]);
+    }
+    k = ggml_permute(ctx, k, 0, 2, 1, 3);
+    return ggml_kv_page_update(ctx, envelope, k, pages);
+}
+
+class llm_graph_input_quest_maintenance : public llm_graph_input_i {
+public:
+    llm_graph_input_quest_maintenance(const llama_kv_cache * kv, ggml_tensor * pages) : kv(kv), pages(pages) {}
+    void set_input(const llama_ubatch *) override { kv->set_input_quest_pages(pages, nullptr); }
+    const llama_kv_cache * kv;
+    ggml_tensor * pages;
+};
+
+void llama_kv_cache::quest_update(llama_context * lctx) {
+    llama_synchronize(lctx);
+    auto * sched = lctx->get_sched();
+    ggml_backend_sched_reset(sched);
+    auto * res = lctx->get_gf_res_reserve();
+    res->reset();
+    auto * ctx = res->get_ctx();
+    auto * gf = res->get_gf();
+    auto * pages = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, quest_dirty.size());
+    ggml_set_input(pages);
+    ggml_set_name(pages, "quest_dirty_pages");
+    slot_info sinfo;
+    sinfo.s0 = 0;
+    sinfo.s1 = n_stream - 1;
+    for (const auto & layer : layers) {
+        ggml_build_forward_expand(gf, build_quest_update(ctx, layer.il, nullptr, pages, sinfo));
+    }
+    res->add_input(std::make_unique<llm_graph_input_quest_maintenance>(this, pages));
+    if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+        throw std::runtime_error("failed to allocate Quest envelope update graph");
+    }
+    res->set_inputs(nullptr);
+    if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("failed to compute Quest envelope update graph");
+    }
+    quest_dirty.clear();
+}
+
 void llama_kv_cache::clear(bool data) {
+    quest_dirty.clear();
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -450,6 +678,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
+
+    quest_mark_removed(seq_id, p0, p1);
 
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -597,6 +827,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     uint32_t new_head = cells.size();
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (quest_enabled && !cells.is_empty(i) && !cells.seq_has(i, seq_id)) {
+            quest_dirty.insert(seq_to_stream[seq_id]*((get_size() + 15)/16) + i/16);
+        }
         if (cells.seq_keep(i, seq_id)) {
             if (new_head == cells.size()) {
                 new_head = i;
@@ -648,6 +881,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
         if (cells.seq_has(i, seq_id)) {
             if (cells.pos_add(i, shift)) {
+                if (quest_enabled) {
+                    quest_dirty.insert(seq_to_stream[seq_id]*((get_size() + 15)/16) + i/16);
+                }
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
@@ -795,6 +1031,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
+    const auto quest_dirty_old = quest_dirty;
 
     bool success = true;
 
@@ -841,6 +1078,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         }
     }
 
+    quest_dirty = quest_dirty_old;
     if (!success) {
         return {};
     }
@@ -908,6 +1146,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             auto * gf = build_graph_shift(res, lctx);
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                if (quest_enabled) {
+                    throw std::runtime_error("failed to allocate Quest K-shift graph");
+                }
                 LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
                 return updated;
             }
@@ -915,6 +1156,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             res->set_inputs(nullptr);
 
             if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+                if (quest_enabled) {
+                    throw std::runtime_error("failed to compute Quest K-shift graph");
+                }
                 LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
                 return updated;
             }
@@ -926,6 +1170,16 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             auto & cells = v_cells[s];
 
             cells.reset_shift();
+        }
+    }
+
+    if (quest_enabled) {
+        if (do_shift || !sc_info.empty()) {
+            quest_mark_all();
+        }
+        if (get_has_quest_dirty()) {
+            quest_update(lctx);
+            updated = true;
         }
     }
 
@@ -2508,6 +2762,12 @@ const slot_info_vec_t *   sinfos_in) {
             throw std::runtime_error("failed to restore kv cache");
         }
 
+        if (quest_enabled) {
+            const uint32_t n_pages = (get_size() + 15)/16;
+            for (uint32_t idx : sinfo.idxs[0]) {
+                quest_dirty.insert(strm*n_pages + idx/16);
+            }
+        }
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
@@ -3133,7 +3393,7 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_context * lctx,
         bool do_shift,
         stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
-    if (!do_shift && this->sc_info.empty()) {
+    if (!do_shift && this->sc_info.empty() && !kv->get_has_quest_dirty()) {
         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
 }
@@ -3189,6 +3449,19 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+ggml_tensor * llama_kv_cache_context::build_quest_update(ggml_context * ctx, int32_t il, ggml_tensor * k_write, ggml_tensor * pages) const {
+    return kv->build_quest_update(ctx, il, k_write, pages, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_quest(ggml_tensor * pages, ggml_tensor * forced, ggml_tensor * mask, const llama_ubatch * ubatch) const {
+    if (pages && pages->buffer) {
+        kv->set_input_quest_pages(pages, &sinfos[i_cur]);
+    }
+    if (forced && forced->buffer) {
+        kv->set_input_quest_forced(forced, mask, ubatch);
+    }
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

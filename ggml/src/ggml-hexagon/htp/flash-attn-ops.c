@@ -75,7 +75,7 @@ struct htp_fa_context {
     float scale;
     float max_bias;
     bool  has_softcap;
-    __fp16 logit_softcap;
+    float logit_softcap;
 
     uint32_t n_head_log2;
     float m0;
@@ -521,6 +521,17 @@ static __attribute__((noinline)) void fa_hvx_merge_and_store_row_f16(
     }
 }
 
+static __attribute__((noinline)) HVX_Vector fa_hvx_softcap_f32(
+        HVX_Vector scores0, HVX_Vector scores1, uint32_t count, float cap) {
+    float scores[64] __attribute__((aligned(128)));
+    *(HVX_Vector *) scores = scores0;
+    *(HVX_Vector *) (scores + 32) = scores1;
+    for (uint32_t i = 0; i < count; ++i) {
+        scores[i] = cap * tanhf(scores[i]);
+    }
+    return hvx_vec_f32_to_f16(*(const HVX_Vector *) scores, *(const HVX_Vector *) (scores + 32));
+}
+
 static __attribute__((noinline)) void fa_hvx_qk_block(
         const struct htp_fa_context * factx,
         const uint8_t * restrict      q_ptr,
@@ -532,16 +543,19 @@ static __attribute__((noinline)) void fa_hvx_qk_block(
     const uint32_t DK       = factx->k->ne[0];
     const size_t   k_stride = factx->size_k_row_padded;
 
+    const bool softcap_f32 = factx->has_softcap && factx->octx->op_params[5] > 0;
     HVX_Vector scores_f16 = Q6_V_vzero();
     if (block_size > 0) {
         HVX_Vector scores0 = hvx_dot_f16_f16_aa_rx32(q_ptr, k_base, k_stride, DK, factx->scale);
         HVX_Vector scores1 = (block_size > 32)
             ? hvx_dot_f16_f16_aa_rx32(q_ptr, k_base + 32 * k_stride, k_stride, DK, factx->scale)
             : Q6_V_vzero();
-        scores_f16 = hvx_vec_f32_to_f16(scores0, scores1);
+        scores_f16 = softcap_f32
+            ? fa_hvx_softcap_f32(scores0, scores1, block_size, factx->logit_softcap)
+            : hvx_vec_f32_to_f16(scores0, scores1);
     }
 
-    if (factx->has_softcap) {
+    if (factx->has_softcap && !softcap_f32) {
         scores_f16 = hvx_vec_tanh_f16(scores_f16);
         scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
     }
@@ -893,6 +907,139 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
         dma_queue_flush(dma_q);
 
         ir += G_local;
+    }
+}
+
+static void fa_grouped_dma_push(dma_queue * dma, dma_data data, size_t dst_stride, size_t src_stride,
+                                size_t row_size, uint32_t rows) {
+    if (dma_queue_depth(dma) + 1 >= dma_queue_capacity(dma)) {
+        dma_queue_flush(dma);
+    }
+    dma_queue_push(dma, data, dst_stride, src_stride, row_size, rows);
+}
+
+static void flash_attn_ext_grouped_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_fa_context * f = data;
+    const struct htp_ops_context * octx = f->octx;
+    const struct htp_tensor * q = octx->src[0];
+    const struct htp_tensor * k = octx->src[1];
+    const struct htp_tensor * v = octx->src[2];
+    const struct htp_tensor * mask = octx->src[3];
+    const struct htp_tensor * sinks = octx->src[4];
+    const struct htp_tensor * rows = octx->src[5];
+    const struct htp_tensor * dst = octx->dst;
+    const uint32_t group = (uint32_t) octx->op_params[5];
+    const uint32_t dim_k = k->ne[0];
+    const uint32_t dim_v = v->ne[0];
+    const size_t acc_bytes = hex_round_up(dim_v * sizeof(float), 256);
+    uint8_t * queries = f->spad_q + ith * f->size_q_block;
+    uint8_t * keys = f->spad_k + ith * f->size_k_block * 2;
+    uint8_t * values = f->spad_v + ith * f->size_v_block * 2;
+    __fp16 * masks = mask ? (__fp16 *) (f->spad_m + ith * f->size_m_block * HVX_FA_DMA_CACHE_SIZE) : NULL;
+    uint8_t * acc = f->spad_a + ith * f->size_vkq_acc;
+    // The second K bank holds source row IDs while the first bank holds gathered K.
+    int32_t * ids = (int32_t *) (keys + f->size_k_block);
+    dma_queue * dma = th->dma_q;
+
+    for (uint32_t task = f->qrow_start + ith; task < f->qrow_start + f->qrows; task += nth) {
+        const uint32_t query = task % q->ne[1];
+        const uint32_t g = task / q->ne[1] % rows->ne[1];
+        const uint32_t stream = task / q->ne[1] / rows->ne[1];
+        const uint32_t head = g * group;
+        const uint32_t kh = fastdiv(head, &f->broadcast_rk2);
+        const uint32_t vh = fastdiv(head, &f->broadcast_rv2);
+        const uint32_t ks = fastdiv(stream, &f->broadcast_rk3);
+        const uint32_t vs = fastdiv(stream, &f->broadcast_rv3);
+        const dma_addr_t row_base = rows->data + (size_t) g * rows->nb[1] + (size_t) query * rows->nb[2] + (size_t) stream * rows->nb[3];
+        const dma_addr_t mask_base = mask ? mask->data + (size_t) query * mask->nb[1] + (size_t) (stream % mask->ne[3]) * mask->nb[3] : 0;
+        float maxima[FA_HVX_G_MAX];
+        float sums[FA_HVX_G_MAX];
+        uint16_t slopes[FA_HVX_G_MAX];
+        uint8_t scores[128] __attribute__((aligned(128)));
+        for (uint32_t h = 0; h < group; ++h) {
+            maxima[h] = HTP_FA_M_INITIAL_VAL;
+            sums[h] = 0.0f;
+            memcpy(&slopes[h], &f->ddr->slopes[head + h], sizeof(slopes[h]));
+            fa_hvx_zero_acc((float *) (acc + h * acc_bytes), hex_round_up(dim_v, 64));
+            const dma_addr_t src = q->data + (size_t) query * q->nb[1] + (size_t) (head + h) * q->nb[2] + (size_t) stream * q->nb[3];
+            fa_grouped_dma_push(dma, dma_make_data(queries + h * f->size_q_row_padded, src),
+                f->size_q_row_padded, q->nb[1], htp_tensor_get_row_size(q->type, dim_k), 1);
+        }
+        dma_queue_flush(dma);
+        if (f->is_q_fp32) {
+            for (uint32_t h = 0; h < group; ++h) {
+                fa_hvx_q_f32_to_f16(queries + h * f->size_q_row_padded, dim_k);
+            }
+        }
+        for (uint32_t first = 0; first < rows->ne[0]; first += FLASH_ATTN_BLOCK_SIZE) {
+            const uint32_t requested = MIN(FLASH_ATTN_BLOCK_SIZE, rows->ne[0] - first);
+            dma_queue_push(dma, dma_make_data(ids, row_base + first * sizeof(int32_t)),
+                requested * 4, requested * 4, requested * 4, 1);
+            dma_queue_pop(dma);
+            uint32_t count = 0;
+            while (count < requested && ids[count] >= 0) {
+                if ((uint32_t) ids[count] >= k->ne[1]) {
+                    htp_ops_context_set_status((struct htp_ops_context *) octx, HTP_STATUS_INVAL_PARAMS);
+                    return;
+                }
+                ++count;
+            }
+            if (!count) break;
+            if (count < FLASH_ATTN_BLOCK_SIZE) {
+                memset(keys + count * f->size_k_row_padded, 0, (FLASH_ATTN_BLOCK_SIZE - count) * f->size_k_row_padded);
+                memset(values + count * f->size_v_row_padded, 0, (FLASH_ATTN_BLOCK_SIZE - count) * f->size_v_row_padded);
+            }
+            for (uint32_t i = 0; i < count;) {
+                uint32_t run = 1;
+                while (i + run < count && ids[i + run] == ids[i] + (int32_t) run) ++run;
+                const dma_addr_t kp = k->data + (size_t) ids[i] * k->nb[1] + (size_t) kh * k->nb[2] + (size_t) ks * k->nb[3];
+                const dma_addr_t vp = v->data + (size_t) ids[i] * v->nb[1] + (size_t) vh * v->nb[2] + (size_t) vs * v->nb[3];
+                fa_grouped_dma_push(dma, dma_make_data(keys + i * f->size_k_row_padded, kp),
+                    f->size_k_row_padded, k->nb[1], dim_k * 2, run);
+                fa_grouped_dma_push(dma, dma_make_data(values + i * f->size_v_row_padded, vp),
+                    f->size_v_row_padded, v->nb[1], dim_v * 2, run);
+                if (mask) {
+                    fa_grouped_dma_push(dma, dma_make_data(masks + i, mask_base + (size_t) ids[i] * 2), run * 2, run * 2, run * 2, 1);
+                }
+                i += run;
+            }
+            dma_queue_flush(dma);
+            bool visible = !mask;
+            for (uint32_t i = 0; mask && i < count; ++i) visible |= isfinite((float) masks[i]);
+            if (visible) {
+                for (uint32_t h = 0; h < group; ++h) {
+                    fa_hvx_qk_block(f, queries + h * f->size_q_row_padded, keys, masks, count, slopes[h], scores);
+                    fa_hvx_sfm_pv_block(f, (float *) (acc + h * acc_bytes), values, scores, count, &maxima[h], &sums[h]);
+                }
+            }
+            if (count < requested) break;
+        }
+        for (uint32_t h = 0; h < group; ++h) {
+            float * output = (float *) (acc + h * acc_bytes);
+            float sum = sums[h];
+            float scale_out = 1.0f;
+            if (sinks) {
+                const float s = f->spad_sinks[head + h];
+                if (s > maxima[h]) {
+                    scale_out = fa_hvx_exp_scalar(maxima[h] - s);
+                    sum = sum * scale_out + 1.0f;
+                } else {
+                    sum += fa_hvx_exp_scalar(s - maxima[h]);
+                }
+            }
+            scale_out = sum == 0.0f ? 0.0f : scale_out / sum;
+            const dma_addr_t out = dst->data + (size_t) (head + h) * dst->nb[1] + (size_t) query * dst->nb[2] + (size_t) stream * dst->nb[3];
+            size_t bytes;
+            if (dst->type == HTP_TYPE_F32) {
+                fa_hvx_finalize_dealt_row_f32(output, output, dim_v, scale_out);
+                bytes = dim_v * sizeof(float);
+            } else {
+                fa_hvx_finalize_dealt_row_f16(output, output, dim_v, scale_out);
+                bytes = dim_v * sizeof(__fp16);
+            }
+            fa_grouped_dma_push(dma, dma_make_data(out, output), bytes, bytes, bytes, 1);
+        }
+        dma_queue_flush(dma);
     }
 }
 
@@ -4137,7 +4284,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.has_softcap = (kparams->logit_softcap != 0.0f);
     factx.logit_softcap = 0;
     if (factx.has_softcap) {
-        factx.logit_softcap = (__fp16) kparams->logit_softcap;
+        factx.logit_softcap = kparams->logit_softcap;
     }
 
     factx.n_head_log2 = kparams->n_head_log2;
@@ -4167,7 +4314,15 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     uint32_t kv_head_start = 0;
     uint32_t n_kv_local    = k->ne[2];
 
-    if (octx->ctx->mdev.count > 1) {
+    const uint32_t row_group = (uint32_t) octx->op_params[5];
+    if (row_group > 0) {
+        const uint32_t total_groups = (neq2 / row_group) * neq1 * neq3;
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(total_groups, 1,
+            octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        qrow_start = range.start;
+        qrows = range.count;
+        n_kv_local = 0;
+    } else if (octx->ctx->mdev.count > 1) {
         const uint32_t mdev_count = octx->ctx->mdev.count;
         const uint32_t mdev_idx   = octx->ctx->mdev.idx;
         const uint32_t n_kv_heads = k->ne[2];
@@ -4239,7 +4394,7 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.n_active_blocks      = factx.n_blocks;
     factx.shared_active_blocks = false;
 
-    if (has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
+    if (row_group == 0 && has_mask && neq1 == 1 && neq3 == 1 && mask->ne[2] == 1 && factx.n_blocks > 1 && factx.n_blocks <= FA_MAX_KV_BLOCKS) {
         factx.n_active_blocks = fa_scan_active_blocks(
             octx->ctx->dma[0], mask, 0, 1, 0, 0, k->ne[1], FLASH_ATTN_BLOCK_SIZE,
             factx.n_blocks, factx.spad_k, factx.size_k_block * 2, factx.ddr->active_blocks);
@@ -4251,6 +4406,12 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         dma_queue * dma_q = octx->ctx->dma[0];
         dma_queue_push(dma_q, dma_make_data(factx.spad_sinks, sinks->data), L.size_sinks, 0, sinks->size, 1);
         dma_queue_pop(dma_q);
+    }
+
+    if (row_group > 0) {
+        octx->status = HTP_STATUS_OK;
+        work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_grouped_thread, &factx, n_hvx);
+        return octx->status;
     }
 
     const bool can_split_kv =

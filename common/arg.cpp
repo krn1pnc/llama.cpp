@@ -1759,6 +1759,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                            }
                        }).set_env("LLAMA_ARG_FLASH_ATTN"));
     add_opt(common_arg(
+        {"--quest-budget"}, "N",
+        "Quest sparse decode token budget (0 = disabled, otherwise >= 68; requires FP16 KV and Flash Attention)",
+        [](common_params & params, int value) {
+            if (value < 0 || (value > 0 && value < 68)) {
+                throw std::invalid_argument("--quest-budget must be 0 or at least 68");
+            }
+            params.quest_budget = value;
+        }
+    ).set_env("LLAMA_ARG_QUEST_BUDGET"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

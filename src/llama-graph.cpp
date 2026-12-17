@@ -755,6 +755,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+    mctx->set_input_quest(quest_pages, quest_forced, self_attn_mask.raw, ubatch);
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -768,6 +769,11 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    if (quest_pages) {
+        res &= quest_pages->ne[1] == params.ubatch.n_tokens;
+        res &= quest_stream_base == mctx->get_quest_stream_base();
+        res &= (quest_forced != nullptr) == (params.ubatch.n_tokens == self_attn_mask.raw->ne[3]);
+    }
 
     return res;
 }
@@ -1313,6 +1319,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    mctx->get_attn()->set_input_quest(inp_attn->quest_pages, inp_attn->quest_forced, inp_attn->self_attn_mask.raw, ubatch);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1340,6 +1347,11 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    if (inp_attn->quest_pages) {
+        res &= inp_attn->quest_pages->ne[1] == params.ubatch.n_tokens;
+        res &= inp_attn->quest_stream_base == mctx->get_attn()->get_quest_stream_base();
+        res &= (inp_attn->quest_forced != nullptr) == (params.ubatch.n_tokens == inp_attn->self_attn_mask.raw->ne[3]);
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3208,7 +3220,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * quest_envelope,
+         ggml_tensor * quest_forced) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3247,7 +3261,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_rows) {
+        if (quest_forced && k->ne[1] > cparams.quest_budget) {
+            GGML_ASSERT(quest_envelope && !kv_rows && !bias && q->ne[1] == 1);
+            auto * rows = ggml_quest_select(ctx0, q, quest_envelope, kq_mask, quest_forced, cparams.quest_budget, 4);
+            cb(rows, "quest_rows", il);
+            cur = ggml_flash_attn_ext_grouped_rows(ctx0, q, k, v, kq_mask, rows, 4, kq_scale, hparams.f_max_alibi_bias,
+                                                  hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        } else if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         } else {
@@ -3472,6 +3492,18 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        if (cparams.quest_budget) {
+            inp->quest_stream_base = mctx_cur->get_quest_stream_base();
+            inp->quest_pages = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, ubatch.n_tokens);
+            ggml_set_input(inp->quest_pages);
+            ggml_set_name(inp->quest_pages, "quest_changed_pages");
+            const int64_t n_stream = inp->self_attn_mask.raw->ne[3];
+            if (ubatch.n_tokens == n_stream) {
+                inp->quest_forced = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 68, 1, 1, n_stream);
+                ggml_set_input(inp->quest_forced);
+                ggml_set_name(inp->quest_forced, "quest_forced_rows");
+            }
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3531,6 +3563,10 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     const auto * mctx_cur = inp->mctx;
+    if (cparams.quest_budget && kq_b) {
+        throw std::runtime_error("Quest does not support attention bias tensors");
+    }
+    ggml_tensor * quest_envelope = nullptr;
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
@@ -3555,8 +3591,13 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+            auto * k_write = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            ggml_build_forward_expand(gf, k_write);
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            if (cparams.quest_budget) {
+                quest_envelope = mctx_cur->build_quest_update(ctx0, il, k_write, inp->quest_pages);
+                ggml_build_forward_expand(gf, quest_envelope);
+            }
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -3567,7 +3608,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), quest_envelope, inp->quest_forced);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

@@ -115,7 +115,7 @@ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_te
 }
 
 static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
-    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT && a->op != GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS) {
         return false;
     }
 

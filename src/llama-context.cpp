@@ -293,6 +293,24 @@ llama_context::llama_context(
 
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cparams.quest_budget = params.quest_budget;
+    if (cparams.quest_budget) {
+        if (cparams.quest_budget < 68 || cparams.quest_budget > INT32_MAX ||
+                params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16 || !cparams.flash_attn) {
+            throw std::runtime_error("Quest requires a budget in [68, INT32_MAX], FP16 K/V and Flash Attention");
+        }
+        if (!cparams.causal_attn || !hparams.causal_attn || hparams.is_mla() || hparams.indexer_top_k > 0 ||
+                hparams.indexer_head_size > 0 || hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+            throw std::runtime_error("Quest requires ordinary causal full attention without an indexer");
+        }
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.is_recr(il) && hparams.has_kv(il) &&
+                    (hparams.n_head_kv(il) == 0 || hparams.n_head(il) % (4*hparams.n_head_kv(il)) != 0)) {
+                throw std::runtime_error("Quest requires the Q/KV head ratio to be divisible by four");
+            }
+        }
+        cparams.auto_fa = false;
+    }
 
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
     // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
@@ -362,7 +380,7 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            cparams.auto_fkvr = cparams.kv_unified && !cparams.quest_budget;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -1044,6 +1062,9 @@ bool llama_context::memory_update(bool optimize) {
         gf_res_prev_active = nullptr;
 
         if (!mctx->apply()) {
+            if (cparams.quest_budget) {
+                throw std::runtime_error("failed to apply Quest memory update");
+            }
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
         }
     }
@@ -1824,6 +1845,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (mctx && cparams.quest_budget) {
+        memory_update(false);
     }
 
     auto * res = get_gf_res_prev();
@@ -3404,7 +3429,9 @@ class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
-    ~llama_io_read_host() {
+    ~llama_io_read_host() { commit(); }
+
+    void commit() override {
         if (rinfos.empty()) {
             return;
         }
@@ -3426,6 +3453,7 @@ public:
         }
 
         ggml_backend_tensor_set_n(tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), rinfos.size());
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -3662,7 +3690,13 @@ public:
     llama_io_read_device(const uint8_t * p, size_t len, const llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs) {
     }
 
-    ~llama_io_read_device() {
+    ~llama_io_read_device() { commit(); }
+
+    void commit() override {
+        if (rinfos.empty()) {
+            GGML_ASSERT(buf_size == 0);
+            return;
+        }
         llama_memory_buffers mbufs_new;
 
         for (const auto & rinfo : rinfos) {
@@ -3799,6 +3833,7 @@ public:
         }
 
         GGML_ASSERT(buf_size == 0);
+        rinfos.clear();
     }
 
     void read(void * dst, size_t size) override {
@@ -4121,6 +4156,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
+        if (cparams.quest_budget) {
+            io.commit();
+            memory_update(false);
+            synchronize();
+        }
     }
 
     return io.n_bytes();
@@ -4137,6 +4177,11 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+        if (cparams.quest_budget) {
+            io.commit();
+            memory_update(false);
+            synchronize();
+        }
     }
 
     return io.n_bytes();
@@ -4225,6 +4270,9 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
     GGML_ASSERT(!opt_ctx);
+    if (cparams.quest_budget) {
+        throw std::runtime_error("Quest does not support training");
+    }
     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
     const uint32_t n_ubatch    = std::min(this->n_ubatch(), n_batch);
@@ -4454,6 +4502,7 @@ llama_context_params llama_context_default_params() {
         /*.n_rs_seq                    =*/ 0,
         /*.n_outputs_max               =*/ 0,
         /*.n_outputs_max_per_seq       =*/ 1,
+        /*.quest_budget                =*/ 0,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
         /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
         /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,

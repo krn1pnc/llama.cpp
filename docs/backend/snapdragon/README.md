@@ -213,6 +213,16 @@ ggml-hex: new session: HTP0 : session-id 0 domain-id 3 uri file:///libggml-htp-v
 | llama 1B Q4_0  | 729.75 MiB | 1.24 B | HTP        |  99 |       4 |     128 |    0 |  tg64 |  51.54 ± 1.13 |
 ```
 
+## Query-aware sparse decode
+
+`--quest-budget N` enables experimental query-aware KV selection. It is disabled by default and requires Flash Attention with F16 K and V caches. Prefill remains dense and incrementally maintains F16 min/max envelopes over 16-token KV pages.
+
+During decode, each group of four query heads scores the pages over the full head dimension. The maximum score across the four heads selects one shared set of source KV rows. The first four and latest 64 visible tokens are retained and count towards the budget. Other tokens are selected as complete visible pages, so the actual selected count can be smaller than `N`. There is no token reranking or INT8 index.
+
+The sparse attention path uses HVX and gathers only selected F16 K/V rows into VTCM. It preserves the original attention mask and the complete DDR KV cache. The existing dense HMX and quantized-KV paths are unchanged. Sparse decode is approximate and can change model output; validate quality for the intended model and budget.
+
+Pages follow physical cache rows. Cache relocation can change page grouping and therefore the sparse selection. Page envelopes are rebuilt from the restored keys; they are not serialized in the state format.
+
 ## Multi-Device Execution Modes
 
 The Hexagon backend supports multiple execution and partitioning modes to accommodate different model sizes, memory

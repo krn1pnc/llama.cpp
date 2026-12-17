@@ -435,6 +435,10 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_KV_PAGE_UPDATE,
+        GGML_OP_QUEST_SELECT,
+        GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS,
+
         GGML_OP_COUNT,
     };
 
@@ -2301,6 +2305,44 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    // Recompute 16-row FP16 page bounds. pages contains (stream*P + page, valid_bits) pairs.
+    // envelope: [2*D, P, Hkv, S], k: [D, Ncap, Hkv, S], pages: I32 [2, U].
+    // The result aliases envelope; minima precede maxima in dimension 0.
+    GGML_API struct ggml_tensor * ggml_kv_page_update(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * envelope,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * pages);
+
+    // Select whole visible pages under a hard row budget, plus unique visible forced rows.
+    // q: [D,Nq,Hq,S], mask: F16 [Nkv,>=Nq,1,S], forced: I32 [F,Nq,1,S].
+    // Result: I32 [budget,Hq/group_size,Nq,S], ascending original row IDs, -1 padding.
+    // group_size divides Hq/Hkv. Unique visible forced rows must fit budget.
+    GGML_API struct ggml_tensor * ggml_quest_select(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * envelope,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * forced,
+            int32_t               budget,
+            int32_t               group_size);
+
+    // rows: I32 [budget,Hq/group_size,Nq,S]. Mask columns retain original K/V row IDs.
+    // Uses GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS; the legacy row-list operation is unchanged.
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_grouped_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * rows,
+            int32_t               group_size,
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_group_size(const struct ggml_tensor * a);
 
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);

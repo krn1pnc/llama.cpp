@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -8967,6 +8968,219 @@ void ggml_compute_forward_top_k(
     }
 }
 
+static float ggml_quest_load(const ggml_tensor * t, int64_t d, int64_t r, int64_t h, int64_t s) {
+    const char * p = (const char *) t->data + d*t->nb[0] + r*t->nb[1] + h*t->nb[2] + s*t->nb[3];
+    return t->type == GGML_TYPE_F32 ? *(const float *) p : GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) p);
+}
+
+void ggml_compute_forward_kv_page_update(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * k = dst->src[0];
+    const int32_t * pages = (const int32_t *) dst->src[1]->data;
+    const int64_t np = dst->ne[1];
+    for (int64_t u = params->ith; u < dst->src[1]->ne[1]; u += params->nth) {
+        const int32_t id = pages[2*u];
+        if (id < 0) {
+            continue;
+        }
+        GGML_ASSERT(id < np*dst->ne[3]);
+        const int64_t s = id/np;
+        const int64_t p = id%np;
+        const uint32_t bits = (uint32_t) pages[2*u + 1];
+        for (int64_t h = 0; h < k->ne[2]; ++h) {
+            ggml_fp16_t * out = (ggml_fp16_t *) ((char *) dst->data + p*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3]);
+            for (int64_t d = 0; d < k->ne[0]; ++d) {
+                float lo = INFINITY;
+                float hi = -INFINITY;
+                bool occupied = false;
+                for (int j = 0; j < 16 && 16*p + j < k->ne[1]; ++j) {
+                    if (bits & (1u << j)) {
+                        occupied = true;
+                        const float x = ggml_quest_load(k, d, 16*p + j, h, s);
+                        lo = std::min(lo, x);
+                        hi = std::max(hi, x);
+                    }
+                }
+                out[d] = GGML_CPU_FP32_TO_FP16(occupied ? lo : 0.0f);
+                out[d + k->ne[0]] = GGML_CPU_FP32_TO_FP16(occupied ? hi : 0.0f);
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_quest_select(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * e = dst->src[1];
+    const ggml_tensor * mask = dst->src[2];
+    const ggml_tensor * forced = dst->src[3];
+    const int gs = ggml_get_op_params_i32(dst, 0);
+    const int64_t nk = mask->ne[0];
+    const int64_t ng = dst->ne[1];
+    struct page_score { int64_t page; float score; int count; };
+    std::vector<page_score> scores;
+    scores.reserve(e->ne[1]);
+    std::vector<uint8_t> selected(nk);
+    std::vector<int32_t> mandatory;
+    mandatory.reserve(std::min(forced->ne[0], nk));
+    for (int64_t iq = params->ith; iq < q->ne[1]*q->ne[3]; iq += params->nth) {
+        const int64_t s = iq/q->ne[1];
+        const int64_t r = iq%q->ne[1];
+        const ggml_fp16_t * m = (const ggml_fp16_t *) ((const char *) mask->data + r*mask->nb[1] + s*mask->nb[3]);
+        const int32_t * f = (const int32_t *) ((const char *) forced->data + r*forced->nb[1] + s*forced->nb[3]);
+        std::fill(selected.begin(), selected.end(), 0);
+        mandatory.clear();
+        for (int64_t j = 0; j < forced->ne[0]; ++j) {
+            const int32_t id = f[j];
+            if (id < 0) {
+                continue;
+            }
+            GGML_ASSERT(id < nk);
+            if (std::isfinite(GGML_CPU_FP16_TO_FP32(m[id])) && !selected[id]) {
+                selected[id] = 1;
+                mandatory.push_back(id);
+            }
+        }
+        GGML_ASSERT(mandatory.size() <= (size_t) dst->ne[0]);
+        int64_t n_visible = 0;
+        for (int64_t j = 0; j < nk; ++j) {
+            n_visible += std::isfinite(GGML_CPU_FP16_TO_FP32(m[j]));
+        }
+        if (n_visible <= dst->ne[0]) {
+            for (int64_t g = 0; g < ng; ++g) {
+                int32_t * out = (int32_t *) ((char *) dst->data + g*dst->nb[1] + r*dst->nb[2] + s*dst->nb[3]);
+                int64_t n = 0;
+                for (int64_t j = 0; j < nk; ++j) {
+                    if (std::isfinite(GGML_CPU_FP16_TO_FP32(m[j]))) {
+                        out[n++] = j;
+                    }
+                }
+                std::fill(out + n, out + dst->ne[0], -1);
+            }
+            continue;
+        }
+        for (int64_t g = 0; g < ng; ++g) {
+            std::fill(selected.begin(), selected.end(), 0);
+            for (int32_t id : mandatory) {
+                selected[id] = 1;
+            }
+            int64_t count = mandatory.size();
+            scores.clear();
+            const int64_t kh = g*gs/(q->ne[2]/e->ne[2]);
+            for (int64_t p = 0; p < e->ne[1] && 16*p < nk; ++p) {
+                int visible = 0;
+                for (int64_t j = 16*p; j < std::min(16*p + 16, nk); ++j) {
+                    visible += !selected[j] && std::isfinite(GGML_CPU_FP16_TO_FP32(m[j]));
+                }
+                if (!visible) {
+                    continue;
+                }
+                float score = -INFINITY;
+                for (int h = 0; h < gs; ++h) {
+                    float bound = 0.0f;
+                    for (int64_t d = 0; d < q->ne[0]; ++d) {
+                        const float x = ggml_quest_load(q, d, r, g*gs + h, s);
+                        bound += std::max(x*ggml_quest_load(e, d, p, kh, s), x*ggml_quest_load(e, d + q->ne[0], p, kh, s));
+                    }
+                    score = std::max(score, bound);
+                }
+                scores.push_back({p, score, visible});
+            }
+            std::sort(scores.begin(), scores.end(), [](const page_score & a, const page_score & b) {
+                return a.score > b.score || (a.score == b.score && a.page < b.page);
+            });
+            for (const page_score & p : scores) {
+                if (p.count > dst->ne[0] - count) {
+                    continue;
+                }
+                for (int64_t j = 16*p.page; j < std::min(16*p.page + 16, nk); ++j) {
+                    if (!selected[j] && std::isfinite(GGML_CPU_FP16_TO_FP32(m[j]))) {
+                        selected[j] = 1;
+                        ++count;
+                    }
+                }
+            }
+            int32_t * out = (int32_t *) ((char *) dst->data + g*dst->nb[1] + r*dst->nb[2] + s*dst->nb[3]);
+            int64_t n = 0;
+            for (int64_t j = 0; j < nk; ++j) {
+                if (selected[j]) {
+                    out[n++] = j;
+                }
+            }
+            std::fill(out + n, out + dst->ne[0], -1);
+        }
+    }
+}
+
+static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * rows = dst->src[5];
+    GGML_ASSERT(!dst->src[6] && !dst->src[7]);
+    const int gs = ggml_flash_attn_ext_get_group_size(dst);
+    float scale, max_bias, softcap;
+    memcpy(&scale, dst->op_params, sizeof(float));
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const uint32_t nh2 = 1u << (uint32_t) floor(log2(q->ne[2]));
+    const float m0 = powf(2.0f, -max_bias/nh2);
+    const float m1 = powf(2.0f, -(max_bias/2.0f)/nh2);
+    std::vector<float> acc(v->ne[0]);
+    for (int64_t i = params->ith; i < q->ne[1]*q->ne[2]*q->ne[3]; i += params->nth) {
+        const int64_t r = i%q->ne[1];
+        const int64_t h = i/q->ne[1]%q->ne[2];
+        const int64_t s = i/(q->ne[1]*q->ne[2]);
+        const int64_t kh = h/(q->ne[2]/k->ne[2]);
+        const int32_t * ids = (const int32_t *) ((const char *) rows->data + (h/gs)*rows->nb[1] + r*rows->nb[2] + s*rows->nb[3]);
+        const float slope = max_bias > 0 ? (h < nh2 ? powf(m0, h + 1) : powf(m1, 2*(h - nh2) + 1)) : 1.0f;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        float mx = -INFINITY;
+        float sum = 0.0f;
+        for (int64_t j = 0; j < rows->ne[0]; ++j) {
+            const int32_t id = ids[j];
+            if (id < 0) {
+                break;
+            }
+            GGML_ASSERT(id < k->ne[1]);
+            const float mv = ggml_quest_load(mask, id, r, 0, s)*slope;
+            if (mv == -INFINITY) {
+                continue;
+            }
+            float dot = 0.0f;
+            for (int64_t d = 0; d < q->ne[0]; ++d) {
+                dot += ggml_quest_load(q, d, r, h, s)*ggml_quest_load(k, d, id, kh, s);
+            }
+            float logit = dot*scale;
+            if (softcap != 0.0f) {
+                logit = softcap*tanhf(logit/softcap);
+            }
+            logit += mv;
+            const float next = std::max(mx, logit);
+            const float a = expf(mx - next);
+            const float b = expf(logit - next);
+            for (int64_t d = 0; d < v->ne[0]; ++d) {
+                acc[d] = acc[d]*a + b*ggml_quest_load(v, d, id, kh, s);
+            }
+            sum = sum*a + b;
+            mx = next;
+        }
+        if (sinks) {
+            const float sink = ((const float *) sinks->data)[h];
+            const float next = std::max(mx, sink);
+            const float a = expf(mx - next);
+            for (float & x : acc) {
+                x *= a;
+            }
+            sum = sum*a + expf(sink - next);
+        }
+        float * out = (float *) ((char *) dst->data + h*dst->nb[1] + r*dst->nb[2] + s*dst->nb[3]);
+        for (int64_t d = 0; d < v->ne[0]; ++d) {
+            out[d] = sum == 0.0f ? 0.0f : acc[d]/sum;
+        }
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9724,6 +9938,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_get_group_size(dst) > 0) {
+        ggml_compute_forward_flash_attn_ext_grouped(params, dst);
+        return;
+    }
     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:

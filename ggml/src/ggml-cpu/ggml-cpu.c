@@ -2180,7 +2180,16 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_sleep(params, tensor);
             } break;
+        case GGML_OP_KV_PAGE_UPDATE:
+            {
+                ggml_compute_forward_kv_page_update(params, tensor);
+            } break;
+        case GGML_OP_QUEST_SELECT:
+            {
+                ggml_compute_forward_quest_select(params, tensor);
+            } break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS:
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
@@ -2582,12 +2591,21 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_KV_PAGE_UPDATE:
+            {
+                n_tasks = MAX(1, MIN(n_threads, node->src[1]->ne[1]));
+            } break;
+        case GGML_OP_QUEST_SELECT:
+            {
+                n_tasks = MAX(1, MIN(n_threads, node->src[0]->ne[1]*node->src[0]->ne[3]));
             } break;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:

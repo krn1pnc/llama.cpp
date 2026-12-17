@@ -15,6 +15,9 @@
 htp_op_code htp_op_remap(const struct ggml_tensor * t) {
     switch (t->op) {
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
+        case GGML_OP_FLASH_ATTN_EXT_GROUPED_ROWS: return HTP_OP_FLASH_ATTN_EXT;
+        case GGML_OP_KV_PAGE_UPDATE:  return HTP_OP_KV_PAGE_UPDATE;
+        case GGML_OP_QUEST_SELECT:    return HTP_OP_QUEST_SELECT;
         case GGML_OP_MUL_MAT:         return htp_is_hadamard(t) ? HTP_OP_HADAMARD : HTP_OP_MUL_MAT;
         case GGML_OP_MUL_MAT_ID:      return HTP_OP_MUL_MAT_ID;
         case GGML_OP_MUL:             return HTP_OP_MUL;
@@ -334,8 +337,8 @@ static bool htp_kparams_solve_flash_attn(
         return false;
     }
 
-    // K/V row lists and bias are not supported
-    if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+    const int32_t group_size = ggml_flash_attn_ext_get_group_size(op);
+    if ((op->src[5] != nullptr && group_size == 0) || ggml_flash_attn_ext_has_bias(op)) {
         return false;
     }
 
@@ -377,6 +380,11 @@ static bool htp_kparams_solve_flash_attn(
 
     const uint32_t n_kv_heads = k->ne[2];
     const uint32_t G          = neq2 / n_kv_heads;
+    if (group_size > 0 && (group_size > FA_HVX_G_MAX || G % group_size != 0 ||
+            k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            (mask && mask->ne[2] != 1))) {
+        return false;
+    }
 
     float scale         = 1.0f;
     float max_bias      = 0.0f;
@@ -392,13 +400,13 @@ static bool htp_kparams_solve_flash_attn(
     kparams->scale         = scale;
     kparams->max_bias      = max_bias;
     kparams->logit_softcap = logit_softcap;
-    kparams->flags         = (opt_fa_split != 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
+    kparams->flags         = (opt_fa_split != 0 && group_size == 0) ? HTP_FA_FLAG_HEAD_SPLIT : 0;
     kparams->G             = G;
 
     // team-split only when a team has >1 member (n_kv_heads < N_cores)
     uint32_t fa_teams = 1, fa_team_size = 1;
     const uint32_t mdev_count = htp_session_mdev_count(sess);
-    if (opt_fa_split && mdev_count > 1) {
+    if (opt_fa_split && group_size == 0 && mdev_count > 1) {
         htp_fa_mdev_teams(n_kv_heads, mdev_count, (kparams->flags & HTP_FA_FLAG_HEAD_SPLIT) != 0, &fa_teams, &fa_team_size);
         if (fa_team_size > 1) {
             kparams->flags |= HTP_FA_FLAG_TEAM_SPLIT;
@@ -414,7 +422,7 @@ static bool htp_kparams_solve_flash_attn(
     kparams->broadcast_rv2 = init_fastdiv_values(q->ne[2] / v->ne[2]);
     kparams->broadcast_rv3 = init_fastdiv_values(q->ne[3] / v->ne[3]);
 
-    if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
+    if (group_size == 0 && htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
@@ -470,7 +478,8 @@ static bool htp_kparams_solve_flash_attn(
         }
     }
 
-    const uint32_t n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
+    const uint32_t n_kv_rows = group_size > 0 ? (uint32_t) op->src[5]->ne[0] : (uint32_t) k->ne[1];
+    const uint32_t n_kv_blocks = (n_kv_rows + 64 - 1) / 64;
     if (n_kv_blocks > FA_MAX_KV_BLOCKS || n_head > 512) {
         return false;
     }
@@ -4463,6 +4472,82 @@ static bool htp_kparams_solve_top_k_mask(
     return true;
 }
 
+static bool htp_kparams_solve_quest(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_quest_kernel_params * params
+) {
+    memset(params, 0, sizeof(*params));
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (op->ne[i] <= 0 || (uint64_t) op->ne[i] > UINT32_MAX) {
+            return false;
+        }
+    }
+    size_t per_thread = 0;
+    uint64_t total = 0;
+    if (op->op == GGML_OP_KV_PAGE_UPDATE) {
+        const ggml_tensor * k = op->src[0];
+        const ggml_tensor * pages = op->src[1];
+        if (!k || !pages || k->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F16 ||
+            pages->type != GGML_TYPE_I32 || pages->ne[0] != 2 || !ggml_is_contiguous(pages) ||
+            !ggml_is_matrix(pages) || k->nb[0] != 2 || op->nb[0] != 2 ||
+            k->ne[0] <= 0 || k->ne[0] > 1024 || k->ne[1] <= 0 || k->ne[1] > INT32_MAX ||
+            op->ne[0] != 2 * k->ne[0] || op->ne[1] != (k->ne[1] + 15) / 16 ||
+            op->ne[2] != k->ne[2] || op->ne[3] != k->ne[3] ||
+            (uint64_t) op->ne[1] * op->ne[3] > INT32_MAX) {
+            return false;
+        }
+        struct htp_quest_update_layout l;
+        htp_quest_update_layout_build(&l, k->ne[0], pages->ne[1]);
+        per_thread = l.total_bytes;
+        total = (uint64_t) pages->ne[1] * k->ne[2];
+    } else {
+        const ggml_tensor * q = op->src[0];
+        const ggml_tensor * envelope = op->src[1];
+        const ggml_tensor * mask = op->src[2];
+        const ggml_tensor * forced = op->src[3];
+        const int32_t group = ggml_get_op_params_i32(op, 0);
+        if (!q || !envelope || !mask || !forced || group <= 0 || group > HTP_QUEST_MAX_GROUP ||
+            (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) ||
+            envelope->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
+            forced->type != GGML_TYPE_I32 || op->type != GGML_TYPE_I32 ||
+            q->ne[0] <= 0 || q->ne[0] > 1024 || q->nb[0] != ggml_type_size(q->type) ||
+            envelope->nb[0] != 2 || envelope->ne[0] != 2 * q->ne[0] ||
+            q->ne[2] % envelope->ne[2] != 0 || (q->ne[2] / envelope->ne[2]) % group != 0 ||
+            mask->ne[0] <= 0 || mask->ne[0] > INT32_MAX ||
+            (mask->ne[0] + 15) / 16 > envelope->ne[1] ||
+            mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != q->ne[3] ||
+            envelope->ne[3] != q->ne[3] || forced->ne[1] != q->ne[1] ||
+            forced->ne[2] != 1 || forced->ne[3] != q->ne[3] ||
+            op->ne[1] != q->ne[2] / group || op->ne[2] != q->ne[1] || op->ne[3] != q->ne[3] ||
+            !ggml_is_contiguous(mask) || !ggml_is_contiguous(forced) || !ggml_is_contiguous(op)) {
+            return false;
+        }
+        struct htp_quest_select_layout l;
+        htp_quest_select_layout_build(&l, q->ne[0], mask->ne[0], group, forced->ne[0], op->ne[0]);
+        per_thread = l.total_bytes;
+        total = (uint64_t) op->ne[1] * op->ne[2] * op->ne[3];
+        params->group_size = group;
+        params->budget = op->ne[0];
+    }
+    if (total == 0 || total > UINT32_MAX || per_thread > UINT32_MAX) {
+        return false;
+    }
+    const size_t capacity = htp_session_vtcm_size(sess);
+    uint32_t workers = (uint32_t) std::min<uint64_t>(htp_session_n_hvx(sess), total);
+    while (workers > 1 && per_thread > capacity / workers) {
+        --workers;
+    }
+    if (per_thread > capacity / workers) {
+        return false;
+    }
+    params->n_hvx = workers;
+    params->per_thread = (uint32_t) per_thread;
+    params->vtcm_size = (uint32_t) (per_thread * workers);
+    params->total_rows = (uint32_t) total;
+    return true;
+}
+
 static bool htp_kparams_solve_fill(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -6455,6 +6540,10 @@ bool htp_kparams_solve(
 
         case HTP_OP_TOP_K_MASK:
             return htp_kparams_invoke<htp_kparams_solve_top_k_mask>(sess, op, kparams);
+
+        case HTP_OP_KV_PAGE_UPDATE:
+        case HTP_OP_QUEST_SELECT:
+            return htp_kparams_invoke<htp_kparams_solve_quest>(sess, op, kparams);
 
         case HTP_OP_FILL:
             return htp_kparams_invoke<htp_kparams_solve_fill>(sess, op, kparams);

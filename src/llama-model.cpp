@@ -3630,6 +3630,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             }
     }
 
+    if (cparams.quest_budget) {
+        std::unique_ptr<llama_memory_i> guard(res);
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(res)) {
+            hybrid->get_mem_attn()->enable_quest();
+        } else if (auto * kv = dynamic_cast<llama_kv_cache *>(res)) {
+            kv->enable_quest();
+        } else {
+            throw std::runtime_error("Quest requires a standard KV cache or a standard hybrid attention cache");
+        }
+        guard.release();
+    }
+
     return res;
 }
 

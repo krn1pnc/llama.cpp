@@ -2,6 +2,10 @@
 
 List of GGML operations and backend support status.
 
+`KV_PAGE_UPDATE` recomputes FP16 min/max envelopes for specified physical 16-row KV pages. `QUEST_SELECT` uses full-dimensional query bounds, shared across query-head groups, to select complete visible pages under a hard row budget. Visible forced rows are deduplicated and retained first; selected original row IDs are sorted and padded with -1. A page that does not fit is skipped, so the result can be underfilled.
+
+The CPU reference supports F32/F16 queries for `QUEST_SELECT` and `FLASH_ATTN_EXT_GROUPED_ROWS`, with FP16 K/V, envelopes, and masks. Grouped attention uses original source row IDs for the mask and supports streams, GQA, ALiBi, softcap, and learned sinks. Bias tensors are not supported in grouped mode. The existing per-slice row-list attention mode is unchanged.
+
 ## How to add a backend to this table:
 
 1. Run `test-backend-ops support --output csv` with your backend name and redirect output to a csv file in `docs/ops/` (e.g., `docs/ops/CUDA.csv`)
@@ -11,6 +15,14 @@ Legend:
 - ✅ Fully supported by this backend
 - 🟡 Partially supported by this backend
 - ❌ Not supported by this backend
+
+| Additional operation | CPU reference | Hexagon HVX |
+|----------------------|---------------|-------------|
+| `KV_PAGE_UPDATE` | FP16 K and envelopes; I32 page descriptors | FP16 K and envelopes; I32 page descriptors |
+| `QUEST_SELECT` | F32/F16 Q; FP16 envelopes and mask; I32 forced rows | F32/F16 Q; FP16 envelopes and mask; I32 forced rows |
+| `FLASH_ATTN_EXT_GROUPED_ROWS` | F32/F16 Q; FP16 K/V and mask; I32 grouped rows | F32/F16 Q; FP16 K/V; broadcast-head mask; I32 grouped rows |
+
+The grouped-row operation has its own opcode. Backends without an implementation do not reinterpret it as legacy row-list attention.
 
 | Operation | BLAS | CANN | CPU | CUDA | ET | HRX | HTP | MTL | OPENVINO | OpenCL | SYCL | Vulkan | WebGPU | ZenDNN | zDNN |
 |-----------|------|------|------|------|------|------|------|------|------|------|------|------|------|------|------|

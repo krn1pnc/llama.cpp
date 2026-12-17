@@ -427,6 +427,9 @@ public:
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * quest_pages = nullptr;  // I32 [2, n_batch]
+    ggml_tensor * quest_forced = nullptr; // I32 [68, 1, 1, n_stream], decode only
+    uint32_t quest_stream_base = 0;
 
     llm_attn_mask self_attn_mask;
 
@@ -1374,7 +1377,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * quest_envelope = nullptr,
+            ggml_tensor * quest_forced = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

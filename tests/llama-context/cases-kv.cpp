@@ -294,6 +294,76 @@ private:
 // sessions
 //
 
+struct case_quest_restore : ctx_test {
+    struct capture {
+        std::vector<uint8_t> envelope;
+    };
+
+    const char * name() const override { return "quest_restore"; }
+    const char * description() const override { return "a fresh stream restores Quest envelopes before sparse decode"; }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (!mr.params.quest_budget) {
+            return "Quest is disabled";
+        }
+        if (mr.is_recurrent()) {
+            return "requires an ordinary KV cache";
+        }
+        return ctx_test::skip_reason(mr);
+    }
+
+    static bool capture_envelope(ggml_tensor * t, bool ask, void * user) {
+        auto & data = *static_cast<capture *>(user);
+        const bool selected = t->op == GGML_OP_QUEST_SELECT && data.envelope.empty();
+        if (ask) {
+            return selected;
+        }
+        if (selected) {
+            data.envelope.resize(ggml_nbytes(t->src[1]));
+            ggml_backend_tensor_get(t->src[1], data.envelope.data(), 0, data.envelope.size());
+        }
+        return true;
+    }
+
+    case_result run(model_run & mr) const override {
+        auto params = common_context_params_to_llama(mr.params);
+        params.n_ctx = 512;
+        params.n_batch = 128;
+        params.n_ubatch = 32;
+        params.n_seq_max = 2;
+        params.kv_unified = false;
+        params.type_k = params.type_v = GGML_TYPE_F16;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.quest_budget = 84;
+        params.cb_eval = capture_envelope;
+        capture source, restored;
+        params.cb_eval_user_data = &source;
+        auto a = init_ctx(mr.model, params, 0);
+        CTX_REQUIRE(a, "failed to initialize source context");
+        const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        for (int p = 0; p < 160; p += 32) {
+            CTX_REQUIRE(decode_gen(a.get(), vocab, 0, p, p + 32), "failed to prefill source");
+        }
+        std::vector<uint8_t> state;
+        CTX_REQUIRE(get_seq_state(a.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to save source");
+        source.envelope.clear();
+        const llama_token token = gen_token(vocab, 0, 160);
+        CTX_REQUIRE(decode_one(a.get(), token, 160, 0), "failed source sparse decode");
+        std::vector<float> expected;
+        CTX_REQUIRE(get_current_logits(a.get(), expected), "missing source logits");
+        params.cb_eval_user_data = &restored;
+        auto b = init_ctx(mr.model, params, 0);
+        CTX_REQUIRE(b, "failed to initialize restore context");
+        CTX_REQUIRE(set_seq_state(b.get(), 1, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to restore into fresh stream");
+        CTX_REQUIRE(decode_one(b.get(), token, 160, 1), "failed restored sparse decode");
+        CTX_REQUIRE(!source.envelope.empty() && source.envelope == restored.envelope, "restored page envelopes differ from the saved keys");
+        std::vector<float> actual;
+        CTX_REQUIRE(get_current_logits(b.get(), actual) && actual.size() == expected.size(), "missing restored logits");
+        CTX_REQUIRE(compare_logits(expected.data(), actual.data(), actual.size()).nmse() <= NMSE_THRESHOLD, "restored sparse logits differ");
+        return case_result::pass();
+    }
+};
+
 // - save a sequence, erase it, restore it, save it again
 // - the two blobs must be identical
 // compares blobs rather than generated text: a partially restored cell still decodes to plausible tokens
@@ -855,6 +925,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(true));
     cases.push_back(std::make_unique<case_state_roundtrip>());
+    cases.push_back(std::make_unique<case_quest_restore>());
     cases.push_back(std::make_unique<case_state_partial_size>());
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
